@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import yaml
@@ -63,6 +64,19 @@ def _save_processed_log(log_path: str, log: dict) -> None:
         json.dump(log, f, indent=2, ensure_ascii=False)
 
 
+def _processed_log_key(result_or_company, fiscal_year: Optional[str] = None, quarter: Optional[str] = None) -> str:
+    """
+    Build a stable processed-log key.
+
+    Older versions keyed only by company, which caused Q1/Q2/Q3 entries to
+    overwrite each other. This helper keeps every fiscal-year + quarter +
+    company extraction independent while remaining easy to read in JSON.
+    """
+    if hasattr(result_or_company, "company_key"):
+        return f"{result_or_company.fiscal_year}_{result_or_company.quarter}_{result_or_company.company_key}"
+    return f"{fiscal_year}_{quarter}_{result_or_company}"
+
+
 def _canonical_company_key(raw: str) -> Optional[str]:
     """Normalise a raw company string to a COMPANY_MAP key, or None."""
     if not raw:
@@ -80,17 +94,41 @@ def _count_investments(data: dict) -> int:
     """Count non-empty investment rows extracted by the NL-31 extractor."""
     if not data:
         return 0
+
     investments = data.get("investments", [])
     count = 0
+
     for inv in investments:
         if isinstance(inv, dict):
-            # Count if at least one numeric field is populated
             numeric_fields = [
-                "cost", "book_value", "market_value",
-                "gross_yield", "net_yield", "income",
+                # NL-31 actual numeric fields
+                "cq_investment",
+                "cq_income",
+                "cq_gross_yield",
+                "cq_net_yield",
+
+                "ytd_cy_investment",
+                "ytd_cy_income",
+                "ytd_cy_gross_yield",
+                "ytd_cy_net_yield",
+
+                "ytd_py_investment",
+                "ytd_py_income",
+                "ytd_py_gross_yield",
+                "ytd_py_net_yield",
+
+                # Backward-compatible fallback fields
+                "cost",
+                "book_value",
+                "market_value",
+                "gross_yield",
+                "net_yield",
+                "income",
             ]
-            if any(inv.get(f) not in (None, "", 0) for f in numeric_fields):
+
+            if any(inv.get(f) not in (None, "") for f in numeric_fields):
                 count += 1
+
     return count
 
 
@@ -174,63 +212,236 @@ def _write_master_excel(master_path: str, all_results: list,
 
 def _slice_pdf_to_tempfile(pdf_path: str, start_page: int, end_page: int) -> str:
     """
-    Extract a page range from a PDF and write it to a temp file.
-    Returns the path to the temp file (caller must delete).
-    Pages are 0-indexed; both start and end are inclusive.
+    Extract a page range from a large consolidated PDF and write it to a temp file.
+
+    Important:
+    - Use PyMuPDF first because pypdf can throw MemoryError on large PDFs.
+    - Fall back to pypdf only if PyMuPDF is unavailable/fails.
+    - If both fail, return the original PDF path instead of crashing the pipeline.
+
+    Pages are 0-indexed; start_page and end_page are inclusive.
     """
+    start_page = max(0, int(start_page))
+    end_page = max(start_page, int(end_page))
+
+    # ------------------------------------------------------------------
+    # 1. Preferred method: PyMuPDF
+    # ------------------------------------------------------------------
+    try:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+
+        doc = fitz.open(pdf_path)
+        page_count = len(doc)
+
+        if page_count == 0:
+            logger.warning(f"  Empty PDF detected, using full file instead: {pdf_path}")
+            doc.close()
+            return pdf_path
+
+        safe_start = min(start_page, page_count - 1)
+        safe_end = min(end_page, page_count - 1)
+
+        sub_doc = fitz.open()
+        sub_doc.insert_pdf(doc, from_page=safe_start, to_page=safe_end)
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+
+        sub_doc.save(tmp_path)
+        sub_doc.close()
+        doc.close()
+
+        return tmp_path
+
+    except Exception as fitz_error:
+        logger.warning(
+            f"  PyMuPDF slicing failed for {os.path.basename(pdf_path)} "
+            f"pages {start_page + 1}-{end_page + 1}: "
+            f"{type(fitz_error).__name__}: {repr(fitz_error)}. "
+            f"Trying pypdf fallback."
+        )
+
+    # ------------------------------------------------------------------
+    # 2. Fallback method: pypdf
+    # ------------------------------------------------------------------
     try:
         import pypdf
+
         reader = pypdf.PdfReader(pdf_path)
         writer = pypdf.PdfWriter()
-        for i in range(start_page, min(end_page + 1, len(reader.pages))):
-            writer.add_page(reader.pages[i])
-        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-        writer.write(tmp)
-        tmp.close()
-        return tmp.name
-    except ImportError:
-        # Fallback: try PyMuPDF (fitz)
-        try:
-            import fitz
-            doc = fitz.open(pdf_path)
-            sub = fitz.open()
-            sub.insert_pdf(doc, from_page=start_page, to_page=end_page)
-            tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-            sub.save(tmp.name)
-            tmp.close()
-            return tmp.name
-        except Exception:
-            # Last resort: return original path
+
+        page_count = len(reader.pages)
+
+        if page_count == 0:
+            logger.warning(f"  Empty PDF detected, using full file instead: {pdf_path}")
             return pdf_path
+
+        safe_start = min(start_page, page_count - 1)
+        safe_end = min(end_page, page_count - 1)
+
+        for i in range(safe_start, safe_end + 1):
+            writer.add_page(reader.pages[i])
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+
+        with open(tmp_path, "wb") as f:
+            writer.write(f)
+
+        return tmp_path
+
+    except MemoryError as memory_error:
+        logger.warning(
+            f"  pypdf MemoryError while slicing large PDF "
+            f"{os.path.basename(pdf_path)}. Using full PDF instead. "
+            f"Error: {type(memory_error).__name__}: {repr(memory_error)}"
+        )
+        return pdf_path
+
+    except Exception as pypdf_error:
+        logger.warning(
+            f"  pypdf slicing failed for {os.path.basename(pdf_path)} "
+            f"pages {start_page + 1}-{end_page + 1}: "
+            f"{type(pypdf_error).__name__}: {repr(pypdf_error)}. "
+            f"Using full PDF instead."
+        )
+        return pdf_path
 
 
 def _find_nl31_section_pages(pdf_path: str, keywords: list, min_matches: int) -> Optional[Tuple[int, int]]:
     """
-    Scan a consolidated PDF for the NL-31 section using keyword matching.
-    Returns (start_page, end_page) 0-indexed, or None if not found.
+    Scan a consolidated PDF for the actual NL-31 section.
+
+    Why this is stricter than simple keyword matching:
+    consolidated PDFs often contain index/cover/summary pages that mention
+    generic words such as Statement of Investment, Book Value, Market Value,
+    Income on Investment, etc. The old detector treated those pages as NL-31,
+    sliced page 1, and the extractor then returned 0/1 rows.
+
+    Returns:
+        (start_page, end_page), 0-indexed and inclusive, or None when no
+        reliable NL-31 page is found.
     """
     try:
         import pdfplumber
+
+        def norm(value: str) -> str:
+            return re.sub(r"\s+", " ", (value or "").upper()).strip()
+
+        def has_any(text: str, phrases: List[str]) -> bool:
+            return any(p in text for p in phrases)
+
+        def is_probable_toc_or_cover(text: str) -> bool:
+            toc_markers = [
+                "TABLE OF CONTENTS",
+                "CONTENTS",
+                "INDEX",
+                "PAGE NO",
+                "PAGE NUMBER",
+                "DISCLOSURES",
+                "FORWARD LOOKING",
+            ]
+            return has_any(text, toc_markers)
+
+        def is_actual_nl31_page(text: str) -> bool:
+            has_nl31_code = has_any(text, [
+                "NL-31",
+                "NL 31",
+                "NL31",
+                "FORM NL-31",
+                "FORM NL 31",
+                "FORM NL31",
+            ])
+
+            has_nl31_title = has_any(text, [
+                "STATEMENT OF INVESTMENT",
+                "STATEMENT OF INVESTMENTS",
+                "INCOME ON INVESTMENT",
+                "INCOME ON INVESTMENTS",
+            ])
+
+            has_table_columns = (
+                has_any(text, ["CURRENT QUARTER", "CURRENT QTR", "CURRENT PERIOD"])
+                and has_any(text, ["YEAR TO DATE", "YTD"])
+                and has_any(text, ["GROSS YIELD", "GROSS YIELD %"])
+                and has_any(text, ["NET YIELD", "NET YIELD %"])
+            )
+
+            has_investment_category = has_any(text, [
+                "CATEGORY OF INVESTMENT",
+                "CATEGORY OF INVESTMENTS",
+                "INVESTMENT CATEGORY",
+                "TYPE OF INVESTMENT",
+            ])
+
+            has_amount_headers = has_any(text, [
+                "BOOK VALUE",
+                "MARKET VALUE",
+                "FAIR VALUE",
+                "INVESTMENT INCOME",
+            ])
+
+            # Strong positive checks. The page should either explicitly identify
+            # NL-31 or have the real NL-31 title plus its table structure.
+            return (
+                has_nl31_code and (has_nl31_title or has_investment_category or has_amount_headers)
+            ) or (
+                has_nl31_title and has_table_columns
+            ) or (
+                has_nl31_title and has_investment_category and has_amount_headers
+            )
+
+        def is_continuation_page(text: str) -> bool:
+            return (
+                has_any(text, ["CATEGORY OF INVESTMENT", "CATEGORY OF INVESTMENTS"])
+                or has_any(text, ["CURRENT QUARTER", "YEAR TO DATE", "GROSS YIELD", "NET YIELD"])
+                or has_any(text, ["TOTAL", "GOVERNMENT SECURITIES", "APPROVED INVESTMENTS", "OTHER INVESTMENTS"])
+            )
+
         with pdfplumber.open(pdf_path) as pdf:
-            total = len(pdf.pages)
             start = None
+            end = None
+
             for i, page in enumerate(pdf.pages):
-                text = (page.extract_text() or "").upper()
-                hits = sum(1 for kw in keywords if kw.upper() in text)
-                if hits >= min_matches:
+                text = norm(page.extract_text() or "")
+                if not text:
+                    continue
+
+                # Keep the legacy keyword score as a weak signal only. It is
+                # never enough by itself, because that caused the page-1 issue.
+                hits = sum(1 for kw in (keywords or []) if norm(str(kw)) in text)
+                strong_page = is_actual_nl31_page(text)
+
+                if is_probable_toc_or_cover(text) and not strong_page:
+                    continue
+
+                if strong_page or (hits >= max(min_matches + 2, 5) and is_continuation_page(text)):
                     if start is None:
                         start = i
-                    # Look ahead: if the next page has < 2 hits, this is the end
                     end = i
-                elif start is not None:
-                    # Section ended
-                    return (start, end)
-            if start is not None:
-                return (start, total - 1)
-    except Exception:
-        pass
-    return None
+                    continue
 
+                if start is not None:
+                    if is_continuation_page(text):
+                        end = i
+                    else:
+                        break
+
+            if start is not None:
+                return (start, end if end is not None else start)
+
+    except Exception as exc:
+        logger.warning(
+            f"  NL-31 dynamic page detection failed for {os.path.basename(pdf_path)}: "
+            f"{type(exc).__name__}: {repr(exc)}"
+        )
+
+    return None
 
 def _file_hash(path: str) -> str:
     h = hashlib.md5()
@@ -380,7 +591,7 @@ def filter_unprocessed(
             if r.company_key in force_company:
                 out.append(r)
             continue
-        entry = log.get(r.company_key)
+        entry = log.get(_processed_log_key(r))
         already_done = (
             entry and
             entry.get("status") in ("success", "partial") and
@@ -587,6 +798,33 @@ def main():
 
             data = _nl31.extract_nl31_from_pdf(pdf_path_to_use)
             filled = _count_investments(data) if data else 0
+            used_full_pdf_fallback = False
+
+            # Safety fallback for consolidated PDFs:
+            # If the detected NL-31 slice produces too few rows, the detected page
+            # was probably an index/cover/summary page. Retry the full PDF and keep
+            # whichever result has more extracted investment rows.
+            if result.source_type == "consolidated" and filled < 3 and pdf_path_to_use != result.pdf_path:
+                logger.warning(
+                    f"  Low extraction from detected NL-31 slice ({filled} rows). "
+                    f"Retrying full consolidated PDF."
+                )
+
+                full_data = _nl31.extract_nl31_from_pdf(result.pdf_path)
+                full_filled = _count_investments(full_data) if full_data else 0
+
+                if full_filled > filled:
+                    logger.info(
+                        f"  Full PDF retry improved extraction: {filled} -> {full_filled} rows"
+                    )
+                    data = full_data
+                    filled = full_filled
+                    used_full_pdf_fallback = True
+                else:
+                    logger.info(
+                        f"  Full PDF retry did not improve extraction: {filled} -> {full_filled} rows"
+                    )
+
             status = "success" if filled >= 3 else "partial" if filled > 0 else "failed"
 
             meta = _get_company_meta(result.company_key)
@@ -605,12 +843,20 @@ def main():
             }
             new_results.append(extraction)
 
-            log[result.company_key] = {
+            log_key = _processed_log_key(result)
+            log[log_key] = {
                 "filename":             result.fname,
                 "status":               status,
                 "extracted_at":         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "values_extracted":     filled,
-                "source_type":          "consolidated_slice" if result.source_type == "consolidated" else "individual",
+                "source_type":          (
+                    "consolidated_full_pdf_fallback"
+                    if used_full_pdf_fallback
+                    else "consolidated_slice"
+                    if result.source_type == "consolidated"
+                    else "individual"
+                ),
+                "fiscal_year":          result.fiscal_year,
                 "quarter":              result.quarter,
                 "quarter_info":         QUARTER_INFO,
                 "year":                 result.year,
@@ -628,9 +874,10 @@ def main():
             logger.info(f"  Done: {result.company_key} ({filled} investments found, {status})")
 
         except Exception as e:
-            logger.error(f"  Failed: {result.company_key} — {e}", exc_info=True)
+            error_text = f"{type(e).__name__}: {repr(e)}"
+            logger.error(f"  Failed: {result.company_key} — {error_text}", exc_info=True)
             failed += 1
-            failed_files.append((result.pdf_path, str(e)))
+            failed_files.append((result.pdf_path, error_text))
 
         finally:
             if tmp_path and os.path.exists(tmp_path):
